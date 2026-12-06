@@ -87,7 +87,192 @@ p {
   	<!-- EXTRASOURCES -->
 	<!-- Loads the Javascript code...-->
   	<script src="src/Runtime.js"></script>
-  	
+  	<script>
+(function() {
+  if (typeof ob === "undefined") return;
+
+  // Replace Fusion's minified 'ob' 2D Renderer with a native WebGL 2D Sprite Batcher
+  const origOb = ob;
+  window.ob = function(canvas) {
+    this.canvas = canvas;
+    this.gl = canvas.getContext("webgl", { alpha: false, antialias: false, premultipliedAlpha: false });
+    
+    // Fallback to 2D if WebGL is disabled in browser
+    if (!this.gl) {
+      return new origOb(canvas);
+    }
+
+    const gl = this.gl;
+    this.Oc = null; // Disable 2D context
+    this.texCache = new WeakMap();
+    this.aE = 1.0; // Current alpha
+    this.cE = 0;   // Current ink effect
+
+    // Compile Shaders
+    const vs = `
+      attribute vec2 a_pos;
+      attribute vec2 a_uv;
+      uniform vec2 u_res;
+      varying vec2 v_uv;
+      void main() {
+        vec2 clip = (a_pos / u_res) * 2.0 - 1.0;
+        gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+        v_uv = a_uv;
+      }`;
+    const fs = `
+      precision mediump float;
+      uniform sampler2D u_tex;
+      uniform float u_alpha;
+      uniform vec4 u_color;
+      uniform int u_useTex;
+      varying vec2 v_uv;
+      void main() {
+        if (u_useTex == 1) {
+          vec4 c = texture2D(u_tex, v_uv);
+          gl_FragColor = vec4(c.rgb, c.a * u_alpha);
+        } else {
+          gl_FragColor = vec4(u_color.rgb, u_color.a * u_alpha);
+        }
+      }`;
+
+    const compile = (t, s) => {
+      const sh = gl.createShader(t);
+      gl.shaderSource(sh, s);
+      gl.compileShader(sh);
+      return sh;
+    };
+
+    this.prog = gl.createProgram();
+    gl.attachShader(this.prog, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(this.prog, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(this.prog);
+    gl.useProgram(this.prog);
+
+    // Quad Vertex & UV Buffers
+    this.posBuf = gl.createBuffer();
+    this.uvBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW);
+
+    this.locPos = gl.getAttribLocation(this.prog, "a_pos");
+    this.locUv = gl.getAttribLocation(this.prog, "a_uv");
+    this.uRes = gl.getUniformLocation(this.prog, "u_res");
+    this.uAlpha = gl.getUniformLocation(this.prog, "u_alpha");
+    this.uColor = gl.getUniformLocation(this.prog, "u_color");
+    this.uUseTex = gl.getUniformLocation(this.prog, "u_useTex");
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  };
+
+  // Upload or fetch cached WebGL texture for a sprite/image
+  ob.prototype.getTex = function(img) {
+    if (!img) return null;
+    let tex = this.texCache.get(img);
+    if (!tex) {
+      const gl = this.gl;
+      tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      this.texCache.set(img, tex);
+    }
+    return tex;
+  };
+
+  // Clear Screen (replaces ob.prototype.WA)
+  ob.prototype.WA = function() {
+    const gl = this.gl;
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.uniform2f(this.uRes, this.canvas.width, this.canvas.height);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  };
+
+  // Draw Active Objects & Sprites (replaces ob.prototype.Ah)
+  ob.prototype.Ah = function(img, x, y, w, h, angle, scaleX, scaleY, hotX, hotY, effect, param) {
+    const gl = this.gl;
+    const src = img.canvas || img.img || img;
+    const tex = this.getTex(src);
+    if (!tex) return;
+
+    // Handle Fusion Ink Effects & Semitransparency
+    let alpha = 1.0;
+    if (effect === 1) alpha = 1.0 - (param / 128.0); // Semitransparent
+    else if ((effect & 4095) === 1) alpha = 1.0 - ((effect >> 16) / 255.0);
+    gl.uniform1f(this.uAlpha, Math.max(0, Math.min(1, alpha)));
+
+    // Additive Blending (Ink Effect 9)
+    if ((effect & 4095) === 9) gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.uniform1i(this.uUseTex, 1);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+
+    // Calculate transformed corners (Rotation, Scale, Hotspot)
+    const sx = scaleX || 1, sy = scaleY || 1;
+    const hx = (hotX || 0) * sx, hy = (hotY || 0) * sy;
+    const rw = (w || src.width) * sx, rh = (h || src.height) * sy;
+    const rad = -(angle || 0) * Math.PI / 180;
+    const cos = Math.cos(rad), sin = Math.sin(rad);
+
+    const pts = [[-hx, -hy], [rw - hx, -hy], [-hx, rh - hy], [rw - hx, rh - hy]];
+    const verts = new Float32Array(8);
+    for (let i = 0; i < 4; i++) {
+      verts[i * 2]     = x + (pts[i][0] * cos - pts[i][1] * sin);
+      verts[i * 2 + 1] = y + (pts[i][0] * sin + pts[i][1] * cos);
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(this.locPos);
+    gl.vertexAttribPointer(this.locPos, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuf);
+    gl.enableVertexAttribArray(this.locUv);
+    gl.vertexAttribPointer(this.locUv, 2, gl.FLOAT, false, 0, 0);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  // Draw Canvas / Text Surfaces (replaces ob.prototype.Us)
+  ob.prototype.Us = function(canvasObj, x, y, w, h, effect, param) {
+    // Re-upload dynamic text/surface texture each frame
+    const src = canvasObj.canvas || canvasObj;
+    if (src) this.texCache.delete(src);
+    this.Ah(src, x, y, w || src.width, h || src.height, 0, 1, 1, 0, 0, effect, param);
+  };
+
+  // Draw Solid Rectangles / Background Color (replaces ob.prototype.ig)
+  ob.prototype.ig = function(x, y, w, h, color) {
+    const gl = this.gl;
+    const r = ((color >> 16) & 255) / 255;
+    const g = ((color >> 8) & 255) / 255;
+    const b = (color & 255) / 255;
+
+    gl.uniform1i(this.uUseTex, 0);
+    gl.uniform1f(this.uAlpha, 1.0);
+    gl.uniform4f(this.uColor, r, g, b, 1.0);
+
+    const verts = new Float32Array([x, y, x + w, y, x, y + h, x + w, y + h]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(this.locPos);
+    gl.vertexAttribPointer(this.locPos, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  // Stub remaining 2D clip/save/restore calls so runtime doesn't throw errors
+  ob.prototype.ew = function() {};
+  ob.prototype.clip = function() {};
+  ob.prototype.save = function() {};
+  ob.prototype.restore = function() {};
+})();
+</script>
+
   <script>
 
 	// Detects if the html file is ran locally.
