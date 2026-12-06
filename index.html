@@ -87,23 +87,20 @@ p {
   	<!-- EXTRASOURCES -->
 	<!-- Loads the Javascript code...-->
   	<script src="src/Runtime.js"></script>
-  	<script>
+<script>
 (function() {
   const origGetContext = HTMLCanvasElement.prototype.getContext;
 
   HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-    // Only intercept the main game canvas ("MMFCanvas")
     if (type === "2d" && this.id === "MMFCanvas" && !this._webglProxy) {
       const gl = origGetContext.call(this, "webgl", { alpha: false, antialias: false, premultipliedAlpha: false }) ||
                  origGetContext.call(this, "experimental-webgl", { alpha: false, antialias: false });
       
-      // Fallback to normal 2D if browser blocks WebGL
       if (!gl) return origGetContext.call(this, "2d", attrs);
 
       const canvas = this;
       const texCache = new WeakMap();
 
-      // Compile WebGL Shaders
       const vs = `
         attribute vec2 a_pos;
         attribute vec2 a_uv;
@@ -155,17 +152,19 @@ p {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-      // Parse CSS hex/rgb strings from Fusion's m.th(color)
       function parseColor(str) {
-        if (typeof str === "string" && str.startsWith("#")) {
-          const hex = parseInt(str.slice(1), 16);
-          return [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255, 1];
+        if (typeof str === "string") {
+          if (str.startsWith("#")) {
+            const hex = parseInt(str.slice(1), 16);
+            return [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255, 1];
+          }
+          const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          if (m) return [m[1]/255, m[2]/255, m[3]/255, m[4] !== undefined ? parseFloat(m[4]) : 1];
         }
-        return [0, 0, 0, 1];
+        return;
       }
 
-      // 2D Transform Matrix stack so Fusion's scale(), translate(), rotate() work in WebGL
-      let mat = [1, 0, 0, 1, 0, 0];
+      let mat =;
       const stack = [];
       function transformPt(x, y) {
         return [mat[0] * x + mat[2] * y + mat[4], mat[1] * x + mat[3] * y + mat[5]];
@@ -213,20 +212,30 @@ p {
         return entry;
       }
 
-      // Complete 2D-to-WebGL Context Proxy
-      const proxy = {
+      const target = {
         canvas: canvas,
         globalAlpha: 1.0,
         fillStyle: "#000000",
         strokeStyle: "#000000",
         lineWidth: 1,
+        font: "10px sans-serif",
+        textAlign: "start",
+        textBaseline: "alphabetic",
         imageSmoothingEnabled: false,
-        set vu(mode) {
+        set globalCompositeOperation(mode) {
           if (mode === "lighter") gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
           else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         },
         save() { stack.push(mat.slice()); },
         restore() { if (stack.length) mat = stack.pop(); },
+        setTransform(a, b, c, d, e, f) { mat = [a, b, c, d, e, f]; },
+        resetTransform() { mat =; },
+        transform(a, b, c, d, e, f) {
+          const m0 = mat[0], m1 = mat[1], m2 = mat[2], m3 = mat[3];
+          mat[0] = m0*a + m2*b; mat[1] = m1*a + m3*b;
+          mat[2] = m0*c + m2*d; mat[3] = m1*c + m3*d;
+          mat[4] += m0*e + m2*f; mat[5] += m1*e + m3*f;
+        },
         translate(x, y) { mat[4] += mat[0]*x + mat[2]*y; mat[5] += mat[1]*x + mat[3]*y; },
         scale(sx, sy) { mat[0] *= sx; mat[1] *= sx; mat[2] *= sy; mat[3] *= sy; },
         rotate(rad) {
@@ -249,11 +258,13 @@ p {
         },
         strokeRect(x, y, w, h) {
           const lw = this.lineWidth || 1;
+          const prev = this.fillStyle;
           this.fillStyle = this.strokeStyle;
           this.fillRect(x, y, w, lw);
           this.fillRect(x, y+h-lw, w, lw);
           this.fillRect(x, y, lw, h);
           this.fillRect(x+w-lw, y, lw, h);
+          this.fillStyle = prev;
         },
         drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
           if (!img || !img.width || !img.height) return;
@@ -273,20 +284,41 @@ p {
           const u1 = (sx + sw) / entry.w, v1 = (sy + sh) / entry.h;
           drawQuad(dx, dy, dx+dw, dy, dx, dy+dh, dx+dw, dy+dh, u0, v0, u1, v1);
         },
-        // Stub vector path calls so preloader/UI doesn't throw errors
-        beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
-        stroke() {}, fill() {}, rect() {}, clip() {}, bezierCurveTo() {},
+        measureText(txt) { return { width: (txt ? txt.length : 0) * 6 }; },
         createLinearGradient() { return { addColorStop() {} }; },
-        createPattern() { return "#000000"; },
-        Dwa() {}
+        createRadialGradient() { return { addColorStop() {} }; },
+        createPattern() { return "#000000"; }
       };
 
+      // Auto-catch any unimplemented 2D methods and log them without crashing
+      const logged = new Set();
+      const proxy = new Proxy(target, {
+        get(obj, prop) {
+          if (prop in obj) {
+            const val = obj[prop];
+            return typeof val === "function" ? val.bind(obj) : val;
+          }
+          if (!logged.has(prop)) {
+            logged.add(prop);
+            console.warn("[WebGL Proxy] Stubbed missing 2D method:", prop);
+          }
+          return function() {};
+        },
+        set(obj, prop, val) {
+          obj[prop] = val;
+          return true;
+        }
+      });
+
       this._webglProxy = proxy;
+      console.log("[WebGL Proxy] Successfully hooked MMFCanvas!");
       return proxy;
     }
     return origGetContext.call(this, type, attrs);
   };
 })();
+</script>
+
 </script>
 
   <script>
